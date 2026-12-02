@@ -58,11 +58,22 @@ def choose_water_point(group):
     group.unmet_water_litres = group.water_need_litres - group.home_water_litres
     group.collected_water_litres = 0.0  # The group clears the previous step's visit.
     group.chosen_water_point = None
+    group.boards_directly = False
 
     # If the group still needs water, it walks to its known point within this step.
     # Amounts below 0.000001 litres count as zero because they result from rounding.
-    if group.unmet_water_litres > 0.000001 and group.known_water_point is not None:
-        group.chosen_water_point = group.known_water_point
+    if group.unmet_water_litres > 0.000001:
+        if group.known_water_point is not None:
+            group.chosen_water_point = group.known_water_point
+        elif group.model.bus_active and group.knows_schedule:
+            # A group without a known point checks the bus schedule. If a bus stop is within
+            # reach, it walks there and tries to board the bus without asking for water.
+            # Otherwise it stays home. A group that doesn't know the schedule stays home.
+            stop = find_nearest_bus_stop(group)
+            if stop is not None:
+                group.chosen_water_point = stop
+                group.boards_directly = True
+    if group.chosen_water_point is not None:
         # Mesa: The group moves to the water point.
         group.move_to(group.model.water_space[group.chosen_water_point])
 
@@ -70,6 +81,8 @@ def choose_water_point(group):
 def collect_water(group):
     """Collect the water still needed, up to the amount left at the chosen point."""
     if group.chosen_water_point is None:  # A group staying home does not collect water at a point.
+        return
+    if group.boards_directly:  # A group at a bus stop only to board does not ask for water.
         return
 
     point_name = group.chosen_water_point
@@ -124,3 +137,206 @@ def observe_city(municipality):
     municipality.observed_groups_without_point_percent = (
         municipality.model.groups_without_point_percent
     )
+
+
+# =========================================================================================
+# Scenario rules: information to residents and the bus
+# =========================================================================================
+
+
+def collect_information(municipality):
+    """Let the municipality record which water points currently supply water."""
+    infrastructure = municipality.model.infrastructure
+    municipality.working_points = [
+        point_name
+        for point_name in infrastructure.water_points
+        if infrastructure.current_point_flow_litres_per_hour[point_name] > 0.000001
+    ]
+
+
+def receive_information(group):
+    """Let an informed group pick the nearest working point in reach, or know no point."""
+    if not group.informed:
+        return
+    municipality = group.model.municipalities[0]
+    target = find_nearest_point(
+        {
+            point_name: distance_m
+            for point_name, distance_m in group.reachable_point_distances_m.items()
+            if point_name in municipality.working_points
+        }
+    )
+    # The group checks again in every step. Without a working point in reach it knows no
+    # point. Then it stays home, or, if buses run, walks to a bus stop (choose_water_point).
+    group.known_water_point = target
+
+
+def find_nearest_bus_stop(group):
+    """Return today's nearest bus stop within walking distance, or None."""
+    served_stations = group.model.bus_managers[0].served_stations
+    return find_nearest_point(
+        {
+            point_name: distance_m
+            for point_name, distance_m in group.reachable_point_distances_m.items()
+            if point_name in served_stations
+        }
+    )
+
+
+def find_groups_within_walking_distance(model):
+    """Return {water point: [groups that can walk there from home]}."""
+    station_groups = {point_name: [] for point_name in model.infrastructure.water_points}
+    for group in model.groups:
+        for point_name in group.reachable_point_distances_m:
+            station_groups[point_name].append(group)
+    return station_groups
+
+
+def find_destination(manager, station):
+    """Return the working point nearest to the station, other than the station itself."""
+    working_points = manager.model.municipalities[0].working_points
+    return find_nearest_point(
+        {
+            name: manager.model.infrastructure.distance_m(station, name)
+            for name in working_points
+            if name != station
+        }
+    )
+
+
+def score_stations(manager):
+    """Return {station: score} for every station that the bus can usefully serve."""
+    model = manager.model
+    working_points = model.municipalities[0].working_points
+    factors = {}
+    for station, groups in manager.station_groups.items():
+        # A station nobody can walk to, or without any destination, cannot be served.
+        if not groups or find_destination(manager, station) is None:
+            continue
+        residents = sum(group.population for group in groups)
+        elderly = sum(group.population for group in groups if group.profile == "elderly")
+        # A working station is its own nearest working point, so its distance is 0.
+        distance_m = 0.0
+        if station not in working_points:
+            distance_m = model.infrastructure.distance_m(
+                station, find_destination(manager, station)
+            )
+        factors[station] = {
+            "distance": distance_m,
+            "unmet_water": manager.unmet_since_choice[station],
+            "residents": residents,
+            "elderly_share": elderly / residents,
+            # Today's day number is the number of routes chosen before today.
+            "days_since_served": len(manager.route_history) - manager.last_served_day[station],
+        }
+
+    scores = {station: 0.0 for station in factors}
+    for factor_name, weight in model.manager_weights.items():
+        # Metres, litres and people have different units. Dividing by the largest value
+        # puts every factor on a scale from 0 to 1.
+        largest = max((values[factor_name] for values in factors.values()), default=0)
+        if largest > 0:
+            for station in factors:
+                scores[station] += weight * factors[station][factor_name] / largest
+    for station in scores:
+        scores[station] += model.manager_bias * manager.personal_preference[station]
+    return scores
+
+
+def choose_stations(manager):
+    """Serve the highest-scoring station(s) today and fix each destination."""
+    scores = score_stations(manager)
+    ranked = sorted(scores, key=scores.get, reverse=True)
+    manager.served_stations = ranked[: manager.model.stations_per_day]
+    manager.destinations = {
+        station: find_destination(manager, station) for station in manager.served_stations
+    }
+    for station in manager.served_stations:
+        manager.last_served_day[station] = len(manager.route_history)
+    manager.route_history.append(list(manager.served_stations))
+    # The manager starts counting the unmet water of the new day.
+    manager.unmet_since_choice = {station: 0.0 for station in manager.station_groups}
+
+
+def run_bus(manager):
+    """Run every bus trip of this step, then note the water still missing."""
+    model = manager.model
+    # A group waits at a stop if it walked there in this step and still needs water. It
+    # either came to board, or asked for water and got none. All queues form before the
+    # first trip, so a group rides at most once.
+    # A group that knows the schedule and whose point has no bus checks it right away. If a stop is within
+    # reach, it goes there to board. Otherwise it goes home.
+    for group in model.groups:
+        if (
+            group.chosen_water_point is not None
+            and not group.boards_directly
+            and group.knows_schedule
+            and group.chosen_water_point not in manager.served_stations
+            and group.unmet_water_litres > 0.000001
+            and group.collected_water_litres <= 0.000001
+        ):
+            stop = find_nearest_bus_stop(group)
+            if stop is not None:
+                group.chosen_water_point = stop
+                group.boards_directly = True
+                group.move_to(model.water_space[stop])  # Mesa: The group walks to the stop.
+
+    queues = {}
+    for station in manager.served_stations:
+        queues[station] = [
+            group
+            for group in manager.station_groups[station]
+            if group.chosen_water_point == station
+            and group.unmet_water_litres > 0.000001
+            and (group.boards_directly or group.collected_water_litres <= 0.000001)
+        ]
+        model.scenario_random.shuffle(queues[station])  # Boarding order is random.
+
+    for _trip in range(model.bus_trips_per_step):
+        # The stop with the highest score runs first, so its riders collect first.
+        for station in manager.served_stations:
+            free_seats = model.bus_capacity
+            still_waiting = []
+            for group in queues[station]:
+                # Groups travel together. One that does not fit waits for the next trip.
+                if group.population <= free_seats + 0.000001:
+                    free_seats -= group.population
+                    ride_bus(group, manager.destinations[station])
+                else:
+                    still_waiting.append(group)
+            queues[station] = still_waiting
+    # Groups still waiting after the last trip fail to board. They go home and forget the
+    # point (a group that asked for water and got none has done so already).
+    for station in manager.served_stations:
+        for group in queues[station]:
+            group.known_water_point = None
+
+    for station, groups in manager.station_groups.items():
+        manager.unmet_since_choice[station] += sum(g.unmet_water_litres for g in groups)
+
+
+def ride_bus(group, destination):
+    """Bring one group to the destination, where it collects the water that is left."""
+    model = group.model
+    start_point = group.chosen_water_point
+    group.chosen_water_point = destination
+    group.move_to(model.water_space[destination])  # Mesa: The group moves with the bus.
+    model.requested_water_litres[destination] += group.unmet_water_litres
+    group.collected_water_litres = min(
+        group.unmet_water_litres, model.remaining_water_litres[destination]
+    )
+    model.remaining_water_litres[destination] -= group.collected_water_litres
+    group.unmet_water_litres -= group.collected_water_litres
+    model.bus_riders += 1
+    model.bus_passengers += group.population
+    model.bus_water_litres += group.collected_water_litres
+    # A group that got water at the destination keeps the point it started from. A group
+    # that asked for water at that point and got none had forgotten it, so it takes it back.
+    # A group that came only to board knows no point. With no water, the group knows none.
+    # Contacts who can walk to the destination may learn it from a rider, through the base
+    # sharing rule.
+    if group.collected_water_litres > 0.000001:
+        if not group.boards_directly:
+            group.known_water_point = start_point
+    else:
+        group.known_water_point = None  # The ride brought no water: forget the point.

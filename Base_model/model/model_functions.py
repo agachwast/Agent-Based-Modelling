@@ -30,9 +30,9 @@ from model.agents import ResidentGroup  # ResidentGroup is the agent defined in 
 
 def check_parameters(model):
     """Stop with a clear message if an input would produce invalid results."""
-    # The supplied tests cover step lengths of 1, 6 and 24 hours.
-    if model.time_step_hours not in (1, 6, 24):
-        raise ValueError("time_step_hours must be 1, 6 or 24.")
+    # A step lasts 20 minutes (1/3 hour), 1, 6 or 24 hours.
+    if model.time_step_hours not in (1 / 3, 1, 6, 24):
+        raise ValueError("time_step_hours must be 1/3, 1, 6 or 24.")
     # A whole number of days gives a whole number of steps.
     if model.simulation_days <= 0 or model.simulation_days != int(model.simulation_days):
         raise ValueError("simulation_days must be a positive whole number.")
@@ -52,9 +52,22 @@ def check_parameters(model):
     for parameter_name, value in (
         ("share_information", model.share_information),
         ("collect_group_data", model.collect_group_data),
+        ("residents_informed", model.residents_informed),
+        ("bus_active", model.bus_active),
     ):
         if not isinstance(value, bool):
             raise ValueError(f"{parameter_name} must be True or False.")
+    if not 0 <= model.information_reach <= 1:
+        raise ValueError("information_reach must be between 0 and 1.")
+    if not 0 <= model.schedule_reach <= 1:
+        raise ValueError("schedule_reach must be between 0 and 1.")
+    for parameter_name, value, minimum in (
+        ("bus_capacity", model.bus_capacity, 0),
+        ("stations_per_day", model.stations_per_day, 1),
+        ("bus_trips_per_step", model.bus_trips_per_step, 1),
+    ):
+        if value < minimum or value != int(value):
+            raise ValueError(f"{parameter_name} must be a whole number of {minimum} or more.")
     # Profile fractions must add up to 1 so that every resident belongs to a profile.
     total_fraction = 0
     for profile_name in model.profiles:
@@ -142,6 +155,22 @@ def link_social_network(model):
         group.contacts = list(model.social_graph.neighbors(group))
 
 
+def choose_informed_groups(model):
+    """Mark a random share of the groups as reached by the municipality's information."""
+    group_list = list(model.groups)
+    informed_count = round(len(group_list) * model.information_reach)
+    for group in model.scenario_random.sample(group_list, informed_count):
+        group.informed = True
+
+
+def choose_schedule_groups(model):
+    """Mark a random share of the groups as knowing the bus schedule."""
+    group_list = list(model.groups)
+    known_count = round(len(group_list) * model.schedule_reach)
+    for group in model.scenario_random.sample(group_list, known_count):
+        group.knows_schedule = True
+
+
 def set_up_data_collection(model):
     """Return a Mesa DataCollector for model results and optional group records."""
     # Each key names a column. Its value names the attribute to read.
@@ -160,6 +189,12 @@ def set_up_data_collection(model):
             calculate_water_need_met_percent,
             [model, profile_name],
         ]
+
+    # The bus columns exist only when the bus runs.
+    if model.bus_active:
+        model_reporters["Bus riders (groups)"] = "bus_riders"
+        model_reporters["Bus passengers (people)"] = "bus_passengers"
+        model_reporters["Water collected by bus riders (litres)"] = "bus_water_litres"
 
     # Mesa: agenttype_reporters record one row per group at each step.
     # Use get_agenttype_vars_dataframe(ResidentGroup) to read these records.
