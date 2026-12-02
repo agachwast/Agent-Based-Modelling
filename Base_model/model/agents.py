@@ -86,11 +86,22 @@ class ResidentGroup(CellAgent):
         self.collected_water_litres = 0.0  # The group collects this many litres at a public point.
         self.unmet_water_litres = 0.0  # The group still needs this many litres after collection.
 
+        self.informed = False  # True if the municipality's information reaches this group.
+        # True if the group knows the bus schedule. Other groups still see and board a bus at
+        # the point they visit, but cannot look for a bus stop elsewhere.
+        self.knows_schedule = False
+        # True if the group walked to a bus stop only to board, without asking for water.
+        self.boards_directly = False
+
         # A group knows at most one water point. It starts with the nearest point it can
         # reach on foot, or None if no point is within walking distance.
         self.known_water_point = agent_functions.find_nearest_point(
             self.reachable_point_distances_m
         )
+
+    def receive_information(self):
+        """If informed, pick the nearest working point in reach, or else know no point."""
+        agent_functions.receive_information(self)
 
     def choose_water_point(self):
         """Use water at home, then visit the known point if the group still needs water."""
@@ -106,13 +117,13 @@ class ResidentGroup(CellAgent):
 
 
 # =========================================================================================
-# Municipality: an example of a second agent type
+# Municipality: collects information about the city
 # =========================================================================================
 
 
 # Mesa: Municipality uses Agent because it does not occupy a cell in the water network.
 class Municipality(Agent):
-    """Record observations about the city without changing water access."""
+    """Record observations and collect which water points work."""
 
     def __init__(self, model):
         """Set the initial observation to zero."""
@@ -123,7 +134,48 @@ class Municipality(Agent):
         # ---------------------------------------------------------------------------------
 
         self.observed_groups_without_point_percent = 0.0  # This is the last observed percentage.
+        self.working_points = []  # The points that work, updated in every step.
+
+    def collect_information(self):
+        """Record which water points work in this step."""
+        agent_functions.collect_information(self)
 
     def observe_city(self):
         """Record the share of groups without a known water point at the end of the step."""
         agent_functions.observe_city(self)
+
+
+# =========================================================================================
+# Bus manager
+# =========================================================================================
+
+
+# Mesa: BusManager uses Agent because it does not occupy a cell in the water network.
+class BusManager(Agent):
+    """Choose the water points where buses stop each day and run the buses."""
+
+    def __init__(self, model):
+        """List who can walk to each station and draw the personal preferences."""
+        super().__init__(model)  # Mesa: This adds the bus manager to the model.
+        # Every water point is a possible bus stop, called a station. {station: [groups
+        # that can walk there from home]}. A group can appear at several stations.
+        self.station_groups = agent_functions.find_groups_within_walking_distance(model)
+        # The personal coefficient: one fixed random preference per station, 0 to 1.
+        self.personal_preference = {
+            station: model.scenario_random.random() for station in self.station_groups
+        }
+        # The unmet litres per station since the last morning choice.
+        self.unmet_since_choice = {station: 0.0 for station in self.station_groups}
+        self.served_stations = []  # The stations served today.
+        self.destinations = {}  # {served station: destination point}, fixed for the day.
+        self.route_history = []  # One list of served stations per day.
+        # The day each station was last served. -1 means the day before the start.
+        self.last_served_day = {station: -1 for station in self.station_groups}
+
+    def choose_stations(self):
+        """Score all stations and choose today's bus stops."""
+        agent_functions.choose_stations(self)
+
+    def run_bus(self):
+        """Take waiting groups from each stop to its destination, once or more per step."""
+        agent_functions.run_bus(self)
