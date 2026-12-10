@@ -43,20 +43,10 @@ from model.agents import BusManager, Municipality, ResidentGroup  # See agents.p
 
 # Each profile defines a fraction of the residents and a maximum walking distance
 # in metres. The fractions must add up to 1. These values are teaching assumptions,
-# not data. Change profiles in the notebook's parameter cell. The notebook passes
-# these profiles to the model, replacing the defaults below.
+# not data. This is the only setting with a default value.
 DEFAULT_PROFILES = {
     "elderly": {"fraction": 0.25, "walking_distance_m": 300},
     "other": {"fraction": 0.75, "walking_distance_m": 1000},
-}
-
-# The bus manager's score weights. Each factor is first scaled from 0 to 1.
-DEFAULT_MANAGER_WEIGHTS = {
-    "distance": 1.0,  # Distance from the station to the nearest working point.
-    "unmet_water": 1.0,  # Water missing in the station's area during the previous day.
-    "residents": 1.0,  # Residents in the station's area.
-    "elderly_share": 1.0,  # Share of elderly residents in the station's area.
-    "days_since_served": 1.0,  # Days since the bus last served the station.
 }
 
 # =========================================================================================
@@ -70,32 +60,36 @@ class WaterAccessModel(Model):
 
     def __init__(
         self,
-        # The model uses the defaults below when a call does not supply a parameter.
-        # The notebook supplies its own values for the main parameters, replacing these
-        # defaults. Each parameter is explained under its banner below.
-        network_name="turin_2x2",
-        time_step_hours=6,
-        simulation_days=20,
-        people_per_group=10,
-        broken_pipe_fraction=0.4,
-        recovery_days=30,
-        share_information=True,
-        water_points_per_district=4,
-        nominal_point_flow_litres_per_hour=900,
-        collect_group_data=False,
+        *,  # Every setting must be given by name.
+        # Only profiles has a default: a call that leaves out another setting raises a
+        # TypeError. The notebook's settings cell supplies all of them. Each parameter is
+        # explained under its banner below.
+        network_name,
+        time_step_hours,
+        simulation_days,
+        people_per_group,
+        broken_pipe_fraction,
+        recovery_days,
+        share_information,
+        water_points_per_district,
+        nominal_point_flow_litres_per_hour,
+        collect_group_data,
+        # Each profile has a fraction of the residents and a walking distance in metres.
         profiles=DEFAULT_PROFILES,
-        water_need_litres_per_person_per_day=15,
-        rng=None,
+        water_need_litres_per_person_per_day,
+        rng,
         # Our scenarios. Both switches off gives the base model.
-        residents_informed=False,
-        bus_active=False,
-        information_reach=0.8,
-        schedule_reach=0.8,
-        bus_capacity=50,
-        stations_per_day=4,
-        bus_trips_per_step=1,
-        manager_weights=DEFAULT_MANAGER_WEIGHTS,
-        manager_bias=0.0,
+        residents_informed,
+        bus_active,
+        information_reach,
+        schedule_reach,
+        bus_capacity,
+        stations_per_day,
+        bus_trips_per_step,
+        # The bus manager's score weights per factor: distance, unmet_water, residents,
+        # elderly_share and days_since_served.
+        manager_weights,
+        manager_bias,
     ):
         """Store the parameters, load the water network and create the resident groups."""
         # Mesa: This call sets up the Model part, including the list of all agents, the
